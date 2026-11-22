@@ -273,6 +273,22 @@ def general_partition(partition):
     return "nonpreemptible" if partition.endswith("-nonp") else "main"
 
 
+def copies_mapped_outputs(localizer_args, output_map):
+    """
+    The localization arguments, with every output an output_map function reads
+    added to files_to_copy_to_outputs if the task uses a scratch disk. Its outputs
+    are otherwise returned as rodisk:// URLs (or bucketmount:// ones, if
+    move_to_bucket moves them), which only a worker can read; make_output_DF runs
+    the functions on the controller, which reads only the NFS copies.
+    """
+    if not output_map or not localizer_args.get("use_scratch_disk"):
+        return localizer_args
+    return {
+      **localizer_args,
+      "files_to_copy_to_outputs" : set(localizer_args.get("files_to_copy_to_outputs") or ()) | set(output_map)
+    }
+
+
 class Orchestrator(object):
     """
     Main class
@@ -555,6 +571,7 @@ class Orchestrator(object):
             self.raw_outputs = stringify(config['outputs'])
         else:
             self.raw_outputs = {}
+        self.localizer_args = copies_mapped_outputs(self.localizer_args, self.output_map)
 
         if len(self.raw_outputs) == 0:
             warnings.warn("No outputs declared", stacklevel=2)
