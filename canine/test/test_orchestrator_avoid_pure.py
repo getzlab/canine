@@ -127,13 +127,29 @@ class TestAScratchDiskJobWithEveryOutputOnNfs:
         assert n == 0 and spec["0"] is not None
 
 
-class TestUnchangedCases:
+class TestAScratchDiskJobWithAnOutputLeftOnItsDisk:
+    """
+    Avoided on its NFS record whether or not its disk still exists: the disk is
+    deleted once the tasks reading it are done, and their rerun is avoided too.
+    """
 
-    def test_a_scratch_disk_job_with_an_output_left_on_its_disk_is_not_avoided(self, tmp_path):
-        '''Its NFS outputs are not a complete record, so it still needs the disk.'''
+    def test_is_avoided_without_its_disk(self, tmp_path):
         finished_job(tmp_path, copied=("mat_file",))
-        n, _ = avoid(tmp_path, use_scratch_disk=True, files_to_copy_to_outputs={"mat_file"})
-        assert n == 0
+        n, spec = avoid(tmp_path, use_scratch_disk=True, files_to_copy_to_outputs={"mat_file"})
+        assert n == 1 and spec["0"] is None
+
+    def test_is_avoided_with_nothing_copied(self, tmp_path):
+        finished_job(tmp_path, copied=())
+        n, spec = avoid(tmp_path, use_scratch_disk=True)
+        assert n == 1 and spec["0"] is None
+
+    def test_is_rerun_when_it_failed(self, tmp_path):
+        finished_job(tmp_path, copied=(), exit_codes=(0, 0, 1))
+        n, spec = avoid(tmp_path, use_scratch_disk=True)
+        assert n == 0 and spec["0"] is not None
+
+
+class TestUnchangedCases:
 
     def test_a_job_without_a_scratch_disk_still_needs_its_workspace(self, tmp_path):
         finished_job(tmp_path)

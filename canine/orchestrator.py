@@ -1144,24 +1144,21 @@ class Orchestrator(object):
                     # TODO
 
                     # A scratch-disk job's workspace is on its disk, so jobs/<id>/workspace
-                    # never exists on NFS, and such a job used to be avoidable only while
-                    # its disk survived -- which the lab's cost-monitoring app deletes about
-                    # a day after last use, so a later rerun redid the work. If every
-                    # output it declares is copied back to NFS (files_to_copy_to_outputs),
-                    # those copies are a complete record of it: avoid it on them instead.
-                    # Likewise if its outputs are moved to a bucket (move_to_bucket),
-                    # which deletes its disk: avoid it while they're still there.
-                    moves_outputs = bool(getattr(localizer, "use_scratch_disk", False)) and \
-                      bool(getattr(localizer, "move_to_bucket", False))
-                    scratch_outputs_on_nfs = bool(getattr(localizer, "use_scratch_disk", False)) and (moves_outputs or \
-                      set(self.raw_outputs) - {"stdout", "stderr"} <= set(getattr(localizer, "files_to_copy_to_outputs", None) or ()))
+                    # never exists on NFS. Its record there (exit codes, manifest, and the
+                    # outputs copied back) is enough to avoid it, whether or not its disk,
+                    # or the bucket objects its outputs were moved to, still exist: they're
+                    # deleted once the tasks reading them are done, and a rerun of those
+                    # is avoided too. A task left to run that reads a deleted output fails
+                    # mounting it; deleting its producer's task directory reruns that.
+                    uses_scratch_disk = bool(getattr(localizer, "use_scratch_disk", False))
+                    moves_outputs = uses_scratch_disk and bool(getattr(localizer, "move_to_bucket", False))
 
                     # check for failed shards
                     for i in js_df.index:
                         # if workspace directory is missing, consider shard failed
                         # this is to disable job avoidance for jobs that write to scratch
                         # directories, which do not generate a workspace directory.
-                        if not scratch_outputs_on_nfs and not transport.isdir(os.path.join(jobs_dir, i, "workspace")):
+                        if not uses_scratch_disk and not transport.isdir(os.path.join(jobs_dir, i, "workspace")):
                             js_df.at[i, "failed"] = True
 
                         # otherwise, make sure all three exit code are OK
@@ -1198,19 +1195,17 @@ class Orchestrator(object):
                         # ...and for a scratch-disk job, only if its copies are really there.
                         # Its delocalizer cannot be rerun without the disk, so one with
                         # anything missing is rerun in full rather than re-delocalized.
-                        if scratch_outputs_on_nfs:
+                        if uses_scratch_disk:
                             copied = set(getattr(localizer, "files_to_copy_to_outputs", None) or ())
                             copies = o_df.loc[o_df["output"].isin(copied), "path"]
-                            # a moved output's symlink points into a bucket mount, which
-                            # isn't on the controller: its object is checked instead. One
-                            # that wasn't moved (a copy failed) is on the disk, which was
-                            # kept; then there's no marker, and the job reruns, resuming
-                            # from its disk.
+                            # a job whose outputs were to be moved, without the marker
+                            # written once they all are, kept them on its disk (a copy
+                            # failed): it reruns, resuming from its disk
                             moved = moves_outputs and \
                               (~o_df["output"].isin(copied | {"stdout", "stderr"}) & (o_df["path"] != "//not_found")).any()
                             if not (js_df.at[i, "output_ok"] and all(
                               transport.exists(os.path.join(output_dir, p)) for p in copies) and
-                              (not moved or localizer.moved_outputs_present(os.path.join(output_dir, i, MOVED_MARKER), transport))):
+                              (not moved or transport.isfile(os.path.join(output_dir, i, MOVED_MARKER)))):
                                 js_df.at[i, "output_ok"] = False
                                 js_df.at[i, "failed"] = True
 

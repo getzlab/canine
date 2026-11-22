@@ -87,11 +87,11 @@ read-only, like any read-only disk, so it has no scratch-disk teardown, but its 
 still runs and moves the outputs off the disk. Once the read-only disks are detached, the disk is
 then deleted (`moved_disk_teardown`, as on a job that ran). If another job on another node still
 has it attached, GCE refuses, and the disk is left for the lab's cleanup. A job whose outputs were moved has no
-disk, so the orchestrator avoids it on its output directory instead, as it avoids a job whose
-outputs are all copied to the NFS (`job_avoid`): if it succeeded, its declared outputs match, its
-NFS copies are there, and every object its `.moved_to_bucket` lists is still in the bucket
-(`moved_outputs_present`, object metadata only). One that is gone (deleted, or expired) means the
-job runs again from the start.
+disk, so the orchestrator avoids it on its output directory instead, as it avoids any scratch-disk
+job (`job_avoid`): if it succeeded, its declared outputs match, its NFS copies are there, and its
+`.moved_to_bucket` marker is (the move finished). Whether the objects are still in the bucket isn't
+checked: they're deleted once the tasks reading them are done. A task left to run that reads one
+fails mounting it; deleting the producing task's directory makes it run again.
 
 ## Options
 

@@ -22,7 +22,7 @@ from collections import namedtuple
 from contextlib import ExitStack, contextmanager
 from . import file_handlers
 from ..backends import AbstractSlurmBackend, AbstractTransport, LocalSlurmBackend
-from ..utils import get_default_gcp_project, get_default_gcp_zone, check_call, canine_logging, localization_bucket_name, get_project_number, _zone_to_region, gcloud_storage_client
+from ..utils import get_default_gcp_project, get_default_gcp_zone, check_call, canine_logging, localization_bucket_name, get_project_number, _zone_to_region
 from hound.client import _getblob_bucket
 import pandas as pd
 import google.cloud.compute_v1, google.api_core.exceptions
@@ -1668,25 +1668,6 @@ class AbstractLocalizer(abc.ABC):
           'fi',
           'rm -f "$CANINE_BUCKET_LC"',
         ]
-
-    def moved_outputs_present(self, marker_path, transport):
-        """
-        Whether a job's moved outputs are all still in their bucket: the
-        objects listed in its .moved_to_bucket marker, which delocalization.py
-        writes once every output is moved. False without the marker (the job
-        didn't move its outputs) or with any object gone (deleted, or expired
-        under the bucket's lifecycle rule). Reads object metadata only.
-        """
-        if not transport.isfile(marker_path):
-            return False
-        with transport.open(marker_path, "r") as f:
-            urls = [l.strip() for l in f if l.strip()]
-        client = gcloud_storage_client()
-        for url in urls:
-            m = re.match(r"gs://([^/]+)/(.+)", url)
-            if m is None or not client.bucket(m[1]).blob(m[2]).exists():
-                return False
-        return True
 
     def create_bucket_mount(self,
       file_paths_arrays: typing.Dict[str, typing.List[file_handlers.FileType]] = {},

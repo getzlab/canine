@@ -265,67 +265,43 @@ class TestTheTeardownScript:
 
 
 class MovingLocalizer(Localizer):
-    def __init__(self, root, present = True, **kwargs):
+    def __init__(self, root, **kwargs):
         super().__init__(root, use_scratch_disk = True, **kwargs)
         self.move_to_bucket = True
-        self.present = present
-        self.checked = []
-
-    def moved_outputs_present(self, marker_path, transport):
-        self.checked.append(marker_path)
-        return self.present
 
 
 class TestAvoidingAJobWhoseOutputsWereMoved:
-    """Its disk is gone; its outputs are in the bucket, or it reruns."""
+    """
+    Its disk is gone, and its objects may be too, once the tasks reading them
+    are done; it's avoided if its move finished.
+    """
 
-    def avoid(self, tmp_path, **kwargs):
+    def avoid(self, tmp_path, marker = True, **kwargs):
         from canine.orchestrator import Orchestrator
+        if marker:
+            (tmp_path / "outputs" / "0" / base.MOVED_MARKER).write_text("gs://b/0/S.mat\n")
         orch = object.__new__(Orchestrator)
         orch.job_spec = {"0": {"individual": "S"}}
         orch.raw_outputs = dict(OUTPUTS)
-        localizer = MovingLocalizer(tmp_path, **kwargs)
-        n, _ = orch.job_avoid(localizer)
-        return n, orch.job_spec, localizer
+        n, _ = orch.job_avoid(MovingLocalizer(tmp_path, **kwargs))
+        return n, orch.job_spec
 
-    def test_is_avoided_while_they_are_in_the_bucket(self, tmp_path):
+    def test_is_avoided_once_its_move_finished(self, tmp_path):
+        # nothing here is in a bucket: whether its objects remain isn't checked
         finished_job(tmp_path, copied = ())
-        n, spec, localizer = self.avoid(tmp_path)
+        n, spec = self.avoid(tmp_path)
         assert n == 1 and spec["0"] is None
-        assert localizer.checked == [str(tmp_path / "outputs" / "0" / base.MOVED_MARKER)]
 
-    def test_is_rerun_when_one_is_gone(self, tmp_path):
+    def test_is_rerun_when_its_move_did_not_finish(self, tmp_path):
+        # its outputs are still on its disk, which was kept: it resumes from it
         finished_job(tmp_path, copied = ())
-        n, spec, _ = self.avoid(tmp_path, present = False)
+        n, spec = self.avoid(tmp_path, marker = False)
         assert n == 0 and spec["0"] is not None
 
     def test_checks_the_copies_too(self, tmp_path):
         finished_job(tmp_path, copied = ())
-        n, _, _ = self.avoid(tmp_path, files_to_copy_to_outputs = {"mat_file"})
+        n, _ = self.avoid(tmp_path, files_to_copy_to_outputs = {"mat_file"})
         assert n == 0, "mat_file was to be copied to NFS, and isn't there"
-
-
-class TestCheckingTheBucket:
-
-    def present(self, tmp_path, urls, existing):
-        marker = tmp_path / base.MOVED_MARKER
-        if urls is not None:
-            marker.write_text("".join(u + "\n" for u in urls))
-        client = MagicMock()
-        client.bucket.side_effect = lambda b: MagicMock(blob = lambda p: MagicMock(exists = lambda: "gs://{}/{}".format(b, p) in existing))
-        localizer = object.__new__(NFSLocalizer)
-        transport = MagicMock(isfile = os.path.isfile, open = open)
-        with patch.object(base, "gcloud_storage_client", return_value = client):
-            return localizer.moved_outputs_present(str(marker), transport)
-
-    def test_every_object_there(self, tmp_path):
-        assert self.present(tmp_path, ["gs://b/0/S.bam", "gs://b/0/S.bai"], {"gs://b/0/S.bam", "gs://b/0/S.bai"})
-
-    def test_one_expired(self, tmp_path):
-        assert not self.present(tmp_path, ["gs://b/0/S.bam", "gs://b/0/S.bai"], {"gs://b/0/S.bam"})
-
-    def test_no_marker(self, tmp_path):
-        assert not self.present(tmp_path, None, set())
 
 
 class TestTheBucket:
