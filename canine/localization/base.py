@@ -3162,7 +3162,9 @@ class AbstractLocalizer(abc.ABC):
               "if [[ ! -d ${CANINE_BUCKETMOUNT_DIR} ]]; then",
               "sudo mkdir -p ${CANINE_BUCKETMOUNT_DIR}",
               "fi",
-              "sudo chown $(id -u):$(id -g) ${CANINE_BUCKETMOUNT_DIR}",
+              # only before it's mounted: a live mount is the job user's, and
+              # root is refused access to it ("chown: cannot access")
+              "mountpoint -q ${CANINE_BUCKETMOUNT_DIR} || sudo chown $(id -u):$(id -g) ${CANINE_BUCKETMOUNT_DIR}",
 
               # unlike RODISK, mounting has no cross-node attach race to
               # protect against: gcsfuse supports many concurrent read-only
@@ -3235,7 +3237,9 @@ class AbstractLocalizer(abc.ABC):
                 'export CANINE_JOB_TEARDOWN="{}"'.format(os.path.join(compute_env['CANINE_JOBS'], jobId, 'teardown.sh')),
                 'export CANINE_DOCKER_ARGS="{docker} $CANINE_DOCKER_ARGS"'.format(docker=' '.join(set(docker_args))),
                 'mkdir -p $CANINE_JOB_INPUTS',
-                'mkdir -p $CANINE_JOB_WORKSPACE',
+                # a scratch disk's workspace is its mountpoint, which localization
+                # makes as root: the job's user can't, and failed on every job
+                'mkdir -p $CANINE_JOB_WORKSPACE' if not self.use_scratch_disk else '',
                 'chmod 755 $CANINE_JOB_LOCALIZATION'
             ]
             # all exported job variables
