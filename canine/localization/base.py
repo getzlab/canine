@@ -1,4 +1,5 @@
 import abc
+import csv
 import os
 import sys
 import typing
@@ -877,6 +878,26 @@ class AbstractLocalizer(abc.ABC):
 
         return path
 
+    def common_copy(self, url, transport):
+        """
+        The common/ file an earlier staging of this directory downloaded `url` to, from
+        the gcloud manifest the downloads keep there (a row per attempt: Source,
+        Destination as a file:// URL, and Result, OK once written). None if there is
+        none, or it is gone.
+        """
+        manifest = self.reserve_path('common', '.gcloud_manifest')
+        with self.transport_context(transport) as transport:
+            if not transport.isfile(manifest.remotepath):
+                return None
+            with transport.open(manifest.remotepath, 'r') as fh:
+                rows = list(csv.DictReader(fh))
+            for row in rows:
+                if row.get("Source") == url and row.get("Result") == "OK":
+                    copy = self.reserve_path('common', os.path.basename(row["Destination"]))
+                    if transport.isfile(copy.remotepath):
+                        return copy
+        return None
+
     def pick_common_inputs(self, inputs: typing.Dict[str, typing.Dict[str, str]], overrides: typing.Dict[str, typing.Optional[str]], transport: typing.Optional[AbstractTransport] = None) -> typing.Dict[str, str]:
         """
         Scans input configuration and overrides to choose inputs which should be treated as common,
@@ -935,14 +956,21 @@ class AbstractLocalizer(abc.ABC):
                 # this path is either a URL that we know how to download, or
                 # a local path
                 if file_handler.localization_mode in {"url", "local"}:
-                    dest_path = self.get_destination_path(
-                      path,
-                      transport,
-                      'common'
-                    )
+                    # a URL an earlier staging of this directory already downloaded is
+                    # reused: gcloud skips a source its manifest lists as completed,
+                    # so a copy under a new name would never be written
+                    dest_path = self.common_copy(path, transport) if file_handler.localization_mode == "url" else None
+                    reused = dest_path is not None
+                    if not reused:
+                        dest_path = self.get_destination_path(
+                          path,
+                          transport,
+                          'common'
+                        )
 
                     try:
-                        self.localize_file(file_handler, dest_path, transport=transport)
+                        if not reused:
+                            self.localize_file(file_handler, dest_path, transport=transport)
 
                         # this is now a regular file, residing at dest_path.remotepath
                         common_dests[path] = file_handlers.HandleRegularFile(dest_path.remotepath)
