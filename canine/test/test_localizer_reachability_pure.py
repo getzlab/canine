@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from canine.localization.local import BatchedLocalizer
+from fake_gcs_api import GCLOUD_TOKEN_LINES, FakeGcsApi, fake_gcs_api  # noqa: F401 (the fixture applies to every test here)
 
 
 BASH = shutil.which("bash")
@@ -510,52 +511,24 @@ class TestTheMountCanWriteItsLog:
         assert os.path.dirname(log) != str(mounts), "the log must not sit in root's directory"
 
 
-# A stand-in gcloud for the freshness check: the bucket's objects are in the JSON file
-# $FAKE_OBJECTS ({name: {"gen": generation, "ct": customTime in epoch seconds}}). It
-# lists them, sets a customTime, and composes an object onto itself if it is still the
-# generation given. FAKE_COMPOSE=fail fails every compose; FAKE_LIST=fail every listing.
-# The bucket's lifecycle rule is FAKE_EXPIRY_DAYS days (1).
-# Each call is appended to $FAKE_OBJECTS.calls.
-FRESHNESS_GCLOUD = r'''#!/usr/bin/env python3
-import calendar, json, os, sys, time
-args, store = sys.argv[1:], os.environ["FAKE_OBJECTS"]
-objects = json.load(open(store))
-with open(store + ".calls", "a") as log:
-    log.write(" ".join(args) + "\n")
-flag = lambda name: next((a.split("=", 1)[1] for a in args if a.startswith(name + "=")), None)
-name = lambda url: url.split("/", 3)[3]
-urls = [a for a in args[3:] if a.startswith("gs://")]
-if args[:3] == ["storage", "objects", "list"]:
-    if os.environ.get("FAKE_LIST") == "fail":
-        sys.exit(1)
-    for url in urls:
-        for n in sorted(objects):
-            if n == name(url) or (url.endswith("/**") and n.startswith(name(url)[:-2])):
-                print("\t".join([n, str(objects[n]["gen"]), "{}.0".format(objects[n]["ct"])])
-                      if "custom_time" in flag("--format") else objects[n]["gen"])
-elif args[:3] == ["storage", "buckets", "describe"]:
-    print(os.environ.get("FAKE_EXPIRY_DAYS", "1"))
-elif args[:3] == ["storage", "objects", "update"]:
-    objects[name(urls[0])]["ct"] = calendar.timegm(time.strptime(flag("--custom-time"), "%Y-%m-%dT%H:%M:%SZ"))
-elif args[:3] == ["storage", "objects", "compose"]:
-    o = objects[name(urls[1])]
-    if os.environ.get("FAKE_COMPOSE") == "fail" or int(flag("--if-generation-match")) != o["gen"]:
-        sys.exit(1)
-    o["gen"] += 1
-json.dump(objects, open(store, "w"))
-'''
+# A stand-in gcloud for the freshness check, which uses it only for a token: the
+# bucket's objects are served to bucket_renew.py by the fake API of fake_gcs_api.py.
+FRESHNESS_GCLOUD = "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n" + GCLOUD_TOKEN_LINES
 
 
 class TestFreshnessCheck:
     """
     A job must not start on content that is at or past its expiry: refreshing it,
     as the heartbeat does, does not stop the lifecycle rule deleting it (see
-    bucket_fresh_function). Two BAMs were deleted under the jobs reading them that way.
+    bucket_renew.py). Two BAMs were deleted under the jobs reading them that way.
     """
     BUCKET = "wolf-1-us-central1-abc"
 
-    def _run(self, tmp_path, ages, loc=None, **env):
-        """ages: {object name: seconds since its customTime}. Returns (process, objects after, calls)."""
+    def _run(self, tmp_path, ages, loc=None, **modes):
+        """
+        ages: {object name: seconds since its customTime}; modes: the fake API's.
+        Returns (process, objects after, the API's calls).
+        """
         import json
         import time
         bin_dir = tmp_path / "bin"
@@ -564,21 +537,20 @@ class TestFreshnessCheck:
         os.chmod(str(bin_dir / "gcloud"), 0o755)
         store = tmp_path / "objects.json"
         store.write_text(json.dumps({n: {"gen": 7, "ct": int(time.time()) - s} for n, s in ages.items()}))
+        FakeGcsApi.current.serve(store, **modes)
         loc = loc or BatchedLocalizer(MagicMock())
         script = "\n".join([
             "set -e",
             'export PATH="{}:$PATH"'.format(bin_dir),
             'CANINE_BUCKETMOUNT="{}"'.format(self.BUCKET),
         ] + loc.bucketmount_freshness_check() + ["echo CHECK_PASSED"])
-        proc = subprocess.run([BASH], input=script.encode(), capture_output=True,
-                              env=dict(os.environ, FAKE_OBJECTS=str(store), **env))
-        calls = tmp_path / "objects.json.calls"
-        return proc, json.loads(store.read_text()), calls.read_text().splitlines() if calls.exists() else []
+        proc = subprocess.run([BASH], input=script.encode(), capture_output=True)
+        return proc, json.loads(store.read_text()), list(FakeGcsApi.current.calls)
 
     def test_recent_content_passes_untouched(self, tmp_path):
         proc, objects, calls = self._run(tmp_path, {"bam/x.bam": 3600, "bam/x.bai": 60})
         assert proc.returncode == 0 and b"CHECK_PASSED" in proc.stdout, proc.stderr.decode()
-        assert [" ".join(c.split()[1:3]) for c in calls] == ["buckets describe", "objects list"]
+        assert calls == ["bucket", "list "]
         assert objects["bam/x.bam"]["gen"] == 7
 
     def test_content_past_its_expiry_gets_a_new_generation_and_the_job_goes_on(self, tmp_path):
@@ -587,24 +559,31 @@ class TestFreshnessCheck:
         assert proc.returncode == 0 and b"CHECK_PASSED" in proc.stdout, proc.stderr.decode()
         assert objects["bam/x.bam"]["gen"] == 8 and time.time() - objects["bam/x.bam"]["ct"] < 60
         assert objects["bam/x.bai"]["gen"] == 7
-        assert b"has been given a new generation" in proc.stderr
+        assert b"now have new generations" in proc.stderr
 
     def test_the_whole_bucket_is_checked(self, tmp_path):
         """The heartbeat refreshes the whole bucket, so nothing in it may go unchecked."""
+        script = "\n".join(BatchedLocalizer(MagicMock()).bucketmount_freshness_check())
+        assert '"gs://${CANINE_BUCKETMOUNT}/**"' in script
         _, _, calls = self._run(tmp_path, {"bam/x.bam": 60})
-        [listing] = [c for c in calls if c.startswith("storage objects list")]
-        assert listing.split()[3] == "gs://{}/**".format(self.BUCKET)
+        assert [c for c in calls if c.startswith("list")] == ["list "]          # no prefix
 
     def test_content_that_stays_old_fails_the_job_before_it_runs(self, tmp_path):
-        proc, _, _ = self._run(tmp_path, {"bam/x.bam": 100000}, FAKE_COMPOSE="fail")
+        proc, _, _ = self._run(tmp_path, {"bam/x.bam": 100000}, compose="fail")
         assert proc.returncode == 1 and b"CHECK_PASSED" not in proc.stdout
         err = proc.stderr.decode()
-        assert "gs://{}/bam/x.bam is at or past its expiry".format(self.BUCKET) in err
+        assert "gs://{}/bam/x.bam#7 is at or past its expiry".format(self.BUCKET) in err
         assert "rerun the task that localized it" in err
+
+    def test_shards_that_mount_together_each_pass(self, tmp_path):
+        """No claim is taken here: each object is renewed by one of them, and none is failed by losing."""
+        proc, objects, _ = self._run(tmp_path, {"bam/x.bam": 100000}, compose="raced")
+        assert proc.returncode == 0 and b"CHECK_PASSED" in proc.stdout, proc.stderr.decode()
+        assert objects["bam/x.bam"]["gen"] == 8
 
     def test_a_failed_listing_only_warns(self, tmp_path):
         """It says nothing about the objects, and a job is not failed over bookkeeping."""
-        proc, _, _ = self._run(tmp_path, {"bam/x.bam": 100000}, FAKE_LIST="fail")
+        proc, _, _ = self._run(tmp_path, {"bam/x.bam": 100000}, listing="fail")
         assert proc.returncode == 0 and b"CHECK_PASSED" in proc.stdout
         assert b"WARNING: could not check the age" in proc.stderr
 
@@ -615,16 +594,16 @@ class TestFreshnessCheck:
         less three beats, so content six days old is recent.
         """
         loc = BatchedLocalizer(MagicMock(), bucketmount_heartbeat_seconds=7200)
-        _, objects, _ = self._run(tmp_path, {"old": 7 * 86400 - 3600, "recent": 6 * 86400}, loc=loc, FAKE_EXPIRY_DAYS="7")
+        _, objects, _ = self._run(tmp_path, {"old": 7 * 86400 - 3600, "recent": 6 * 86400}, loc=loc, expiry_days="7")
         assert (objects["old"]["gen"], objects["recent"]["gen"]) == (8, 7)
 
     def test_it_runs_before_the_reachability_check_and_the_heartbeat(self):
         """Before the heartbeat, whose first beat would make old content look recent."""
         script = TestASkippedJobIsNotChecked._localization_script(finished=False)
-        check = script.index("canine_bucket_fresh \"${CANINE_BUCKETMOUNT}\"")
+        check = script.index("canine_bucket_renew \"${CANINE_BUCKETMOUNT}\"")
         assert check < script.index("does not resolve inside bucket mount")
         assert check < script.index(".bucketmount_heartbeat_pids")
 
     def test_a_skipped_job_is_not_checked(self):
         """It reads none of its inputs, so their state must not fail it."""
-        assert "canine_bucket_fresh" not in TestASkippedJobIsNotChecked._localization_script(finished=True)
+        assert "canine_bucket_renew" not in TestASkippedJobIsNotChecked._localization_script(finished=True)

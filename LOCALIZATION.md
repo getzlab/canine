@@ -184,7 +184,7 @@ The label still carries the state, for readers and for older canine versions, bu
 | Label | Meaning | Worker does |
 |---|---|---|
 | `success` + objects present, all recent | Content is there | Skip upload, refresh customTime |
-| `success` + objects present, some **at or near their expiry** | Content is there, but a refresh would not keep it | Give those objects a new generation, then as above; re-upload any that could not be given one |
+| `success` + objects present, some **at or near their expiry** | Content is there, but a refresh would not keep it | Take the claim and give those objects a new generation, then as above; re-upload any that could not be given one |
 | `success` + objects **absent** | Content aged out under the lifecycle rule | Take the claim and re-upload |
 | `working`, `stale`, or absent | An upload is in progress, was abandoned, or has not started | Take the claim if it is dead or absent, else wait |
 
@@ -220,8 +220,8 @@ those jobs, which failed with gcsfuse's "stale file handle". The project's audit
 refreshes succeeding and no delete call by anyone: the rule deleted them.
 
 So content present in the bucket is reused only if none of it is at or near its expiry, and an
-object that is gets a **new generation** first (`canine_bucket_fresh`, from
-`bucket_fresh_function` in `base.py`).
+object that is gets a **new generation** first. The staged script `bucket_renew.py` does that,
+called through the shell function `canine_bucket_renew` (`bucket_renew_function` in `base.py`).
 
 * **The limit** is the expiry less three consumer heartbeats (`bucket_stale_margin`): 21 h for
   a one-day bucket with the defaults. An object whose customTime is that old, or older, is not
@@ -231,26 +231,47 @@ object that is gets a **new generation** first (`canine_bucket_fresh`, from
   localizer's `localization_expiry_days`. A bucket keeps the rule it was created with, and a
   job also mounts the buckets that hold moved outputs, which expire after a week. A bucket with
   no `daysSinceCustomTime` rule has nothing to check, and nothing in it is touched.
-* **The new generation** is made by composing the object onto itself
-  (`gcloud storage objects compose <object> <object> --if-generation-match=<generation>`). That
-  is one server-side operation of a couple of seconds whatever the size: 2 s for 320 GB. The
-  result is a composite object, with a CRC32C and no MD5, like the parallel downloader's.
-* **Three steps, in this order.** A new generation starts with the customTime of the one it
-  replaces, and must not start past its expiry. So customTime is first moved up to the limit ago
-  (short of the expiry, and still old by this measure), then the object is composed, then the
-  new generation's customTime is set to now. If the first or second step fails, the object still
-  reads as old and the next check tries again. Set to now before the compose, an object the
-  compose then failed on looked recent to the next check while still being the generation that
-  may be deleted.
-* **The compose is conditional on the generation that was listed.** Shards that mount together
-  each find the object old and each try. One succeeds; the others' fail on the generation, see
-  that it has changed, and go on. A generation a job has begun to read is never replaced under
-  it, which matters because gcsfuse pins the generation when it opens a file.
+* **The new generation** is made by composing the object onto itself. That is one server-side
+  operation of a couple of seconds whatever the size: 2 s for 320 GB. The result is a composite
+  object, with a CRC32C and no MD5, like the parallel downloader's.
+* **One request does all of it for an object.** The compose names the generation that was
+  listed as its only source, is conditional on that still being the live generation, and sets
+  the new generation's customTime to now. A new generation therefore never exists with an old
+  customTime, and a compose that fails leaves the object exactly as it was, still old, for the
+  next check to try again. The request goes to the JSON API through the parallel downloader's
+  client, because `gcloud storage objects compose` cannot set a customTime. The metadata a
+  compose would otherwise drop (content type and encoding, custom metadata, storage class) is
+  carried over from the listing.
+* **One process does a whole bucket,** with the composes in parallel threads: 204 objects in
+  5 s, measured. From the shell, one object at a time and three `gcloud` commands for each, a
+  reference directory of 1,700 objects took an hour and a half, in every workflow that found it
+  old.
+* **Being conditional, the compose is safe without a lock.** Shards that mount together each
+  find the object old and each try. One succeeds; the others are refused, see that the
+  generation has changed, and go on. A generation a job has begun to read is never replaced
+  under it, which matters because gcsfuse pins the generation when it opens a file.
+* **A bucket is renewed once all the same, by whoever holds the claim.** Every workflow that
+  shares a reference bucket finds it old at the same moment. The look a job takes before
+  claiming changes nothing (`canine_bucket_renew --check`); the job that then wins the claim
+  renews the content, finds it reusable and releases the claim without uploading; the others
+  wait on the claim and then find the content recent. Only the two places with no claim to take
+  renew without one: the controller's populated check (§4) and a job's mount (§6).
 * **An object that could not be given one** is not reused. The upload script removes it, so that
-  the copy, which skips what is already there, uploads it again. The controller's check leaves
-  the job to a node. A job mounting it fails before it runs anything (§6).
+  the copy, which skips what is already there, uploads it again. It is removed by generation
+  (`gs://<bucket>/<name>#<generation>`, as the script reports it), so a newer generation that a
+  mounting job made in the meantime stays. The controller's check leaves the job to a node. A
+  job mounting it fails before it runs anything (§6).
+* **A check that could not be made** (the rule or the listing could not be read, or the script
+  could not be run) is told apart from old content: nothing is removed on the strength of it.
+  The script's exit code for old content is 10, because an interpreter exits 1 on an error of
+  its own.
 * **Left alone:** an object with no customTime, which never meets the rule, and the mount leases
-  under `_MOUNTS/`, which are meant to expire.
+  under `_MOUNTS/` and the upload claim, which are bookkeeping and meant to expire.
+
+`bucket_renew.py` is staged with the other scripts (`STAGED_SCRIPTS`) and, like
+`parallel_download.py`, which it imports from beside it, must not import canine. The shell
+function runs the installed package's copy where there is one, as on the controller, and the
+staged copy otherwise, as on a node, with canine's own interpreter where that exists.
 
 This rests on the rule's deletion of the old generation not reaching the new one. That is what
 replacing an object means everywhere else in Cloud Storage, but it has not been observed here.
@@ -321,7 +342,9 @@ canine to settle each job on the controller (`Orchestrator.resolve_localizations
   already populated (`bucket_populated_script`: `success` plus every object present, none
   of them at or near its expiry once any that was has been given a new generation, §3),
   refreshing customTime if so. That check transfers nothing, so the node job still does any
-  claiming, uploading and downloading.
+  claiming, uploading and downloading. It has no claim to take, so it renews old content
+  without one, which is safe (§3) and costs each workflow that finds the same content old a
+  request an object.
 
 A job settled this way is dropped from the batch, the way job avoidance drops one, and is never
 submitted. Its `stdout` and `stderr` are the controller-side output, written where
@@ -710,8 +733,10 @@ cheaply.
    mount it long after, and its heartbeat would then refresh content already past its expiry,
    which does not save it. The whole bucket is checked, not this job's inputs alone, because the
    heartbeat refreshes the whole bucket: an object it refreshed unchecked would look recent to
-   the next job, whatever its state. An object that is still old afterwards fails the job
-   (`exit 1`) before it has run anything. A bucket that could not be listed is only warned of.
+   the next job, whatever its state. No claim is taken: shards that mount together each try, and
+   each object is renewed by one of them. An object that is still old afterwards, or that went
+   while it was being renewed, fails the job (`exit 1`) before it has run anything. A bucket
+   that could not be listed is only warned of.
 
 7. **Reachability check** (`bucketmount_reachability_check()`, `base.py:1435`). Every input
    symlink pointing into this mount must resolve, or `exit 5`. A mounted-but-empty bucket is
