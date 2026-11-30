@@ -192,6 +192,97 @@ def bucket_complete_function(upload_plan):
     lines += ['  return 0', '}']
     return lines
 
+# How many consumer heartbeats before its expiry an object stops being used as it is
+# (bucket_fresh_function): enough that one failed beat cannot let an object a job has
+# just mounted reach its deadline.
+BUCKET_STALE_BEATS = 3
+
+def bucket_fresh_function():
+    """
+    A shell function, canine_bucket_fresh <bucket> <margin> <URL>..., that returns 0
+    only if no object the URLs match is within <margin> seconds of its expiry, or
+    past it, having first given each such object a new generation.
+
+    The expiry is the bucket's own: the days of its daysSinceCustomTime rule, which
+    is what it was created with, whoever created it and with whatever setting (a
+    job also mounts the buckets that hold moved outputs, which have an expiry of
+    their own). A bucket with no such rule has nothing to check. "Old", below, is a
+    customTime that expiry less <margin> ago, or earlier.
+
+    Refreshing customTime does not save an object that is already past its expiry.
+    The lifecycle rule acts some time after its condition is met, and deletes the
+    object even if its customTime was moved forward in between: two BAMs a rerun found
+    in their buckets 4.6 h past their expiry were refreshed at once, and again by the
+    jobs reading them, and were deleted 1 h 43 min after the first refresh, under
+    those jobs (2026-11-30). So an object that old, or close to it, is replaced by a
+    new generation of itself before anything relies on it, by composing it onto
+    itself: a server-side operation of a couple of seconds whatever its size (320 GB
+    in 2 s). The result is a composite object, with a CRC32C and no MD5, like the
+    parallel downloader's.
+
+    A new generation starts with the customTime of the one it replaces, and must not
+    start past its expiry. So the steps are three:
+
+      1. customTime is moved up to where "old" begins: <margin> short of the expiry,
+         and still old by this function's own measure.
+      2. The object is composed onto itself, if it is still the generation listed.
+      3. The new generation's customTime is set to now.
+
+    If the first or second step fails the object still reads as old, so the next
+    check tries again; set to now before the compose, an object the compose then
+    failed on would have looked recent while still being the generation that may be
+    deleted. If only the third fails, the new generation is old by this measure and
+    is composed again next time, which costs seconds.
+
+    The compose is conditional on the generation that was listed. Jobs that find the
+    same object old at the same moment each try, one succeeds, and the others see a
+    generation that is no longer the one they listed and leave it alone, so a
+    generation a job has begun to read is never replaced under it.
+
+    Returns 1 if an object is still old and still the listed generation afterwards
+    (their URLs are left in the array CANINE_BUCKET_STALE), and 2 if the bucket's
+    rule or its objects could not be read. A URL that matches no object is not an error here; an object
+    with no customTime never meets the lifecycle rule, and is left alone, as are the
+    mount leases under _MOUNTS/, which are bookkeeping and meant to expire.
+    """
+    return [
+      'canine_bucket_fresh() {',
+      '  local bucket=$1 margin=$2 limit listing name gen ct url short rc=0',
+      '  shift 2',
+      '  CANINE_BUCKET_STALE=()',
+      '  [ $# -gt 0 ] || return 0',
+      # the days of the bucket's rule: the fewest, should it ever have several
+      '  limit=$(gcloud storage buckets describe "gs://$bucket" --format="value(lifecycle_config.rule[].condition.daysSinceCustomTime)" 2> /dev/null) || return 2',
+      "  limit=$(tr -c '0-9' '\\n' <<< \"$limit\" | grep . | sort -n | head -1)",
+      '  [ -n "$limit" ] && [ "$limit" -gt 0 ] || return 0',
+      # an expiry no longer than the margin: half of it, so that recent content stays recent
+      '  if [ $(( limit * 86400 )) -gt $(( margin * 2 )) ]; then limit=$(( limit * 86400 - margin )); else limit=$(( limit * 43200 )); fi',
+      '  listing=$(gcloud storage objects list "$@" --format="value(name,generation,custom_time.date(%s))" 2> /dev/null) || return 2',
+      "  while IFS=$'\\t' read -r name gen ct; do",
+      '    case "$name" in _MOUNTS/*) continue;; esac',
+      '    ct=${ct%%.*}',
+      '    case "$ct" in ""|*[!0-9]*) continue;; esac',
+      '    [ $(( $(date +%s) - ct )) -ge "$limit" ] || continue',
+      '    url="gs://$bucket/$name"',
+      # where "old" begins, as a timestamp: GNU date takes -d @<epoch>, BSD date -r <epoch>
+      '    short=$(( $(date +%s) - limit ))',
+      '    short=$(date -u -d "@$short" +%Y-%m-%dT%H:%M:%SZ 2> /dev/null || date -u -r "$short" +%Y-%m-%dT%H:%M:%SZ)',
+      '    if gcloud storage objects update "$url" --custom-time="$short" > /dev/null 2>&1 &&',
+      '       gcloud storage objects compose "$url" "$url" --if-generation-match="$gen" > /dev/null 2>&1; then',
+      '      gcloud storage objects update "$url" --custom-time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /dev/null 2>&1 || :',
+      '      echo "INFO: $url was at or near its expiry, and has been given a new generation" >&2',
+      '      continue',
+      '    fi',
+      # not this job's doing, but done: another job gave it a new generation first
+      '    ct=$(gcloud storage objects list "$url" --format="value(generation)" 2> /dev/null) || ct=""',
+      '    if [ -n "$ct" ] && [ "$ct" != "$gen" ]; then continue; fi',
+      '    CANINE_BUCKET_STALE+=("$url")',
+      '    rc=1',
+      '  done <<< "$listing"',
+      '  return $rc',
+      '}',
+    ]
+
 def retried_copy(copy):
     """
     `copy`, rerun up to three times.
@@ -487,6 +578,10 @@ class AbstractLocalizer(abc.ABC):
               .format(bucketmount_heartbeat_seconds, localization_expiry_days)
             )
         self.bucketmount_heartbeat_seconds = bucketmount_heartbeat_seconds
+        # How long before its expiry an object in a bucket is no longer used as it
+        # is (bucket_fresh_function): a few heartbeats. The check above keeps this
+        # under three quarters of this localizer's own expiry.
+        self.bucket_stale_margin = int(BUCKET_STALE_BEATS * bucketmount_heartbeat_seconds)
 
         self.controller_resolution = resolve_on_controller
 
@@ -2062,7 +2157,13 @@ class AbstractLocalizer(abc.ABC):
 
         return [
           'CANINE_BUCKET_CT=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
-        ] + self._lifecycle_file_lines() + bucket_complete_function(upload_plan) + [
+        ] + self._lifecycle_file_lines() + bucket_complete_function(upload_plan) + bucket_fresh_function() + [
+          # Content that is all there is reused only if none of it is at or near
+          # its expiry, once any that was has been given a new generation.
+          'canine_bucket_reusable() {',
+          '  canine_bucket_complete && canine_bucket_fresh {b} {limit} {objs}'.format(
+            b = shlex.quote(bucket), limit = self.bucket_stale_margin, objs = all_objects),
+          '}',
           'CANINE_BUCKET_WAITS=0',
           'CANINE_BUCKET_CLAIM={claim}'.format(claim = shlex.quote("gs://{}/{}".format(bucket, BUCKET_CLAIM_OBJECT))),
           'CANINE_BUCKET_CLAIM_BODY=$(mktemp)',
@@ -2135,17 +2236,17 @@ class AbstractLocalizer(abc.ABC):
           '    done',
           '    CANINE_BUCKET_STATE=$(gcloud storage buckets describe {burl} --format="value(labels.wolf)" 2>/dev/null)'.format(burl = burl),
           '  fi',
-          # "success" with the content present is the only state that needs no
-          # upload. The content may have aged out under the lifecycle rule, so the
-          # label alone is not enough.
-          '  if [ "$CANINE_BUCKET_STATE" == "success" ] && canine_bucket_complete; then',
+          # "success" with the content present, and none of it at or near its expiry,
+          # is the only state that needs no upload. The content may have aged out
+          # under the lifecycle rule, so the label alone is not enough.
+          '  if [ "$CANINE_BUCKET_STATE" == "success" ] && canine_bucket_reusable; then',
           '    echo "INFO: localization bucket {b} {populated}" >&2'.format(b = bucket, populated = BUCKET_ALREADY_POPULATED),
           '  elif canine_bucket_claim; then',
           # Look again now that the claim is ours. The label was read before the
           # claim, and an uploader finishing in between sets "success" and then
           # releases its claim -- so a claim won after that release always sees
           # "success" here. Without this, that late job uploaded a second time.
-          '    if [ "$(gcloud storage buckets describe {burl} --format="value(labels.wolf)" 2>/dev/null)" == "success" ] && canine_bucket_complete; then'.format(
+          '    if [ "$(gcloud storage buckets describe {burl} --format="value(labels.wolf)" 2>/dev/null)" == "success" ] && canine_bucket_reusable; then'.format(
             burl = burl),
           '      echo "INFO: localization bucket {b} {populated}, by another job, while claiming it" >&2'.format(
             b = bucket, populated = BUCKET_ALREADY_POPULATED),
@@ -2182,6 +2283,15 @@ class AbstractLocalizer(abc.ABC):
           # object ACLs that project editors and viewers read through, and adds no
           # IAM role in their place (tested: a 403 reading the bucket's own object).
           '    canine_bucket_label --update-labels=wolf=working --public-access-prevention || :',
+          # An object left by an earlier upload is skipped, not rewritten, by the
+          # copies below. One at or near its expiry is given a new generation here
+          # like any other; one that could not be is removed, so that it is
+          # uploaded again and not left to be deleted under whatever reads it.
+          '    canine_bucket_fresh {b} {limit} {objs} || for CANINE_OBJ in "${{CANINE_BUCKET_STALE[@]}}"; do'.format(
+            b = shlex.quote(bucket), limit = self.bucket_stale_margin, objs = all_objects),
+          '      echo "INFO: removing $CANINE_OBJ, which is at or near its expiry, so that it is uploaded again" >&2',
+          '      gcloud storage rm "$CANINE_OBJ" > /dev/null 2>&1 || :',
+          '    done',
           # The heartbeat. It refreshes the claim's update time, conditional on
           # this job's generation, so it can never keep someone else's claim alive.
           #
@@ -2247,17 +2357,19 @@ class AbstractLocalizer(abc.ABC):
     def bucket_populated_script(self, upload_plan, bucket_prefix):
         """
         Commands that exit 0 only if the localization bucket is already populated,
-        refreshing its objects' customTime as a node job finding it populated would.
+        refreshing its objects' customTime as a node job finding it populated would,
+        and like it giving any object at or near its expiry a new generation first
+        (bucket_fresh_function).
 
-        Read-only apart from that refresh, so it is safe to run for a job with inputs
-        a node must move: they need one only when the bucket still has to be filled.
+        It transfers nothing, so it is safe to run for a job with inputs a node must
+        move: they need one only when the bucket still has to be filled.
         """
         bucket = bucket_prefix[len("gs://"):] if bucket_prefix.startswith("gs://") else bucket_prefix
         burl = shlex.quote("gs://" + bucket)
         all_objects = bucket_object_patterns(upload_plan)
-        return bucket_complete_function(upload_plan) + [
-          'if [ "$(gcloud storage buckets describe {burl} --format="value(labels.wolf)" 2>/dev/null)" == "success" ] && canine_bucket_complete; then'.format(
-            burl = burl),
+        return bucket_complete_function(upload_plan) + bucket_fresh_function() + [
+          'if [ "$(gcloud storage buckets describe {burl} --format="value(labels.wolf)" 2>/dev/null)" == "success" ] && canine_bucket_complete && canine_bucket_fresh {b} {limit} {objs}; then'.format(
+            burl = burl, b = shlex.quote(bucket), limit = self.bucket_stale_margin, objs = all_objects),
           '  echo "INFO: localization bucket {b} {populated}" >&2'.format(b = bucket, populated = BUCKET_ALREADY_POPULATED),
           # refresh the expiry clock, as the node job this replaces would have
           '  gcloud storage objects update {objs} --custom-time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /dev/null 2>&1 || :'.format(objs = all_objects),
@@ -2508,10 +2620,12 @@ class AbstractLocalizer(abc.ABC):
           # cannot come from CANINE_BUCKETMOUNT -- it is a plain shell variable,
           # never exported, so the child would see an empty string and update
           # "gs:///**". Pass it as $1 instead.
+          # The first beat is at once, not an interval after the mount: an object
+          # that is close to its expiry when it is mounted would pass it in between.
           "cat > \"${CANINE_BUCKETMOUNT_HB}\" <<'CANINE_HEARTBEAT_EOF'",
           'while true; do',
-          '  sleep {}'.format(int(self.bucketmount_heartbeat_seconds)),
           '  gcloud storage objects update "gs://$1/**" --custom-time="$(date -u +%Y-%m-%dT%H:%M:%SZ)" > /dev/null 2>&1 || :',
+          '  sleep {}'.format(int(self.bucketmount_heartbeat_seconds)),
           'done',
           'CANINE_HEARTBEAT_EOF',
           'set +e; bash "${CANINE_BUCKETMOUNT_HB}" "${CANINE_BUCKETMOUNT}" & echo $! >> ${CANINE_JOB_INPUTS}/.bucketmount_heartbeat_pids; set -e',
@@ -2579,6 +2693,40 @@ class AbstractLocalizer(abc.ABC):
           'if [ -f ${CANINE_JOB_INPUTS}/.bucketmount_logs ]; then',
           '  python3 {} ${{CANINE_JOB_INPUTS}} --report-only || :'.format(
             os.path.join(canine_root, 'bucketmount_check.py')),
+          'fi',
+        ]
+
+    def bucketmount_freshness_check(self):
+        """
+        Commands that keep this job from relying on content, in the bucket mount
+        currently being processed, that is at or near its expiry: each such object
+        is given a new generation first (bucket_fresh_function).
+
+        The task that localized an input checks it the same way, but a job can
+        mount it long after: its heartbeat would then refresh an object already
+        past its expiry, which does not save it, and the job would lose it
+        part-way through.
+
+        The whole bucket is checked, not this job's inputs alone, because the
+        heartbeat refreshes the whole bucket: an object it refreshed unchecked
+        would look recent to the next job, whatever its state.
+
+        An object that is still old afterwards fails the job, before it has run
+        anything; one that is gone is left to the reachability check. A bucket that
+        could not be listed is only warned of: like the lease, this is bookkeeping,
+        and the lookup failing says nothing about the objects.
+        Expects CANINE_BUCKETMOUNT to be set -- i.e. this belongs inside the
+        per-bucket mount loop, before the heartbeat starts.
+        """
+        return bucket_fresh_function() + [
+          'CANINE_BM_FRESH=0',
+          'canine_bucket_fresh "${{CANINE_BUCKETMOUNT}}" {limit} "gs://${{CANINE_BUCKETMOUNT}}/**" || CANINE_BM_FRESH=$?'.format(
+            limit = self.bucket_stale_margin),
+          'if [ $CANINE_BM_FRESH == 1 ]; then',
+          '  echo "ERROR: ${CANINE_BUCKET_STALE[*]} is at or past its expiry in ${CANINE_BUCKETMOUNT} and could not be given a new generation, so it may be deleted at any time; rerun the task that localized it" >&2',
+          '  exit 1',
+          'elif [ $CANINE_BM_FRESH != 0 ]; then',
+          '  echo "WARNING: could not check the age of the content of ${CANINE_BUCKETMOUNT}" >&2',
           'fi',
         ]
 
@@ -3208,8 +3356,9 @@ class AbstractLocalizer(abc.ABC):
               ") 200>${CANINE_BUCKETMOUNT_MOUNTLOCK} || exit 1",
               "fi",
 
-            # a skipped job doesn't read its inputs, so one that's gone mustn't fail it
-            ] + (self.bucketmount_reachability_check() if not skips_job else []) + self.bucketmount_lease_register() + self.bucketmount_heartbeat_start() + self.bucketmount_log_mark() + [
+            # a skipped job doesn't read its inputs, so one that's gone, or at its
+            # expiry, mustn't fail it
+            ] + (self.bucketmount_freshness_check() + self.bucketmount_reachability_check() if not skips_job else []) + self.bucketmount_lease_register() + self.bucketmount_heartbeat_start() + self.bucketmount_log_mark() + [
 
               'echo "INFO: Successfully mounted bucket ${CANINE_BUCKETMOUNT}." >&2',
 

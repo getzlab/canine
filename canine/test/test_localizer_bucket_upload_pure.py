@@ -908,6 +908,12 @@ FAKE_GCS_GCLOUD = r'''#!/usr/bin/env python3
 # so concurrent jobs race the way they do against GCS, and the claim's compare-and-swap
 # is atomic. FAKE_CP selects how input copies behave: "ok", "fail", or "hang".
 # FAKE_SUCCESS_RC makes every wolf=success label update fail.
+# With an ages.json in the state ({object URL: {"gen": generation, "ct": customTime in
+# epoch seconds, or null}}) it also lists those objects, sets their customTime, composes
+# one onto itself and removes one. FAKE_LIST=fail makes every listing fail; FAKE_COMPOSE
+# is "ok", "fail", or "raced": another job gives the object its new generation first.
+# FAKE_EXPIRY_DAYS is the days of the bucket's lifecycle rule (1; empty for no rule), and
+# FAKE_RULE=fail makes reading it fail.
 import fcntl, json, os, sys, time
 state = os.environ["FAKE_STATE"]
 args = sys.argv[1:]
@@ -954,6 +960,60 @@ if args[:2] in (["storage", "cp"], ["storage", "rsync"]) and not is_claim(args[-
     sys.exit(0)
 
 fcntl.flock(lock, fcntl.LOCK_EX)
+
+def ages():
+    try:
+        return json.load(open(path("ages.json")))
+    except (OSError, ValueError):
+        return None
+
+def matching(objects, urls):
+    # an exact URL names one object; <prefix>/** every object under it
+    return [o for u in urls for o in sorted(objects) if o == u or (u.endswith("/**") and o.startswith(u[:-2]))]
+
+urls = [a for a in args[3:] if a.startswith("gs://")]
+if args[:3] == ["storage", "objects", "list"]:
+    if os.environ.get("FAKE_LIST") == "fail":
+        print("ERROR: (gcloud.storage.objects.list) HTTPError 403", file=sys.stderr)
+        sys.exit(1)
+    objects = ages() or {}
+    for o in matching(objects, urls):
+        if "custom_time" in (flag("--format") or ""):
+            ct = objects[o]["ct"]
+            print("{}\t{}\t{}".format(o.split("/", 3)[3], objects[o]["gen"], "" if ct is None else "{}.0".format(ct)))
+        else:
+            print(objects[o]["gen"])
+    sys.exit(0)
+if args[:3] == ["storage", "objects", "update"] and ages() is not None and not is_claim(args[3]):
+    import calendar
+    objects = ages()
+    ct = calendar.timegm(time.strptime(flag("--custom-time"), "%Y-%m-%dT%H:%M:%SZ"))
+    for o in matching(objects, urls):
+        if objects[o]["ct"] is not None and ct < objects[o]["ct"]:
+            print("ERROR: HTTPError 400: Custom time cannot be decreased.", file=sys.stderr)
+            sys.exit(1)
+        objects[o]["ct"] = ct
+    write("ages.json", objects)
+    sys.exit(0)
+if args[:3] == ["storage", "objects", "compose"]:
+    objects, mode = ages() or {}, os.environ.get("FAKE_COMPOSE", "ok")
+    if mode == "raced" and args[4] in objects:
+        objects[args[4]] = {"gen": objects[args[4]]["gen"] + 1, "ct": int(time.time())}
+        write("ages.json", objects)
+    if mode == "fail" or args[4] not in objects or int(flag("--if-generation-match")) != objects[args[4]]["gen"]:
+        print("ERROR: HTTPError 412: At least one of the pre-conditions you specified did not hold.",
+              file=sys.stderr)
+        sys.exit(1)
+    objects[args[4]]["gen"] += 1                      # the customTime carries over
+    write("ages.json", objects)
+    sys.exit(0)
+if args[:2] == ["storage", "rm"] and ages() is not None and not is_claim(args[-1]):
+    objects = ages()
+    objects.pop(args[-1], None)
+    write("ages.json", objects)
+    if os.path.exists(path("objects.json")):
+        write("objects.json", [o for o in json.load(open(path("objects.json"))) if o != args[-1]])
+    sys.exit(0)
 if args[:3] == ["storage", "buckets", "create"]:
     if os.path.exists(path("exists")):
         sys.exit(1)                                   # 409: someone else created it
@@ -962,9 +1022,13 @@ if args[:3] == ["storage", "buckets", "create"]:
 if args[:3] == ["storage", "buckets", "describe"]:
     if not os.path.exists(path("exists")):
         sys.exit(1)
+    if os.environ.get("FAKE_RULE") == "fail" and "lifecycle_config" in (flag("--format") or ""):
+        sys.exit(1)
     for a in args:
         if a.startswith("--format=value(labels."):
             print(labels().get(a[len("--format=value(labels."):-1], ""))
+        elif a.startswith("--format=value(lifecycle_config"):
+            print(os.environ.get("FAKE_EXPIRY_DAYS", "1"))   # the days of its daysSinceCustomTime rule
     sys.exit(0)
 if args[:3] == ["storage", "buckets", "update"]:
     d = labels()
@@ -1914,9 +1978,13 @@ class TestEveryObjectMustBeThere:
         item = self._dir_item()
         for script in ("\n".join(loc.bucket_upload_script([item], self.B, "us-central1")),
                        "\n".join(loc.bucket_populated_script([item], self.B))):
+            # canine_bucket_fresh refreshes one listed object at a time ("$url");
+            # what it lists is checked below
             refreshes = [l for l in script.splitlines() if "objects update" in l and ".wolf_claim" not in l
-                         and "CANINE_BUCKET_CLAIM" not in l]
+                         and "CANINE_BUCKET_CLAIM" not in l and '"$url"' not in l]
             assert refreshes and all("/data/funcotator/**" in l for l in refreshes)
+            checks = [l for l in script.splitlines() if "canine_bucket_fresh " in l and "()" not in l]
+            assert checks and all("/data/funcotator/**" in l for l in checks)
 
     def test_a_partly_expired_directory_is_repopulated(self, tmp_path):
         import json
@@ -2104,3 +2172,267 @@ class TestALeftoverUploadMount:
         assert proc.returncode != 0
         assert "-zu " + self.MP in self._unmounts(state), err
         assert fake_labels(state).get("wolf") == "stale"
+
+
+FRESH_BUCKET = "wolf-1-us-central1-abc"
+
+
+def object_aged(seconds, gen=7):
+    """An object's entry for the fake's ages.json: its customTime that long ago (None: it has none)."""
+    import time
+    return {"gen": gen, "ct": None if seconds is None else int(time.time()) - seconds}
+
+
+def run_fresh(tmp_path, objects, urls, margin=3 * 3600, **env):
+    """
+    Run canine_bucket_fresh on `urls` against a fake bucket holding `objects`
+    ({name in the bucket: object_aged(...)}). Returns (its return code, the URLs it left
+    in CANINE_BUCKET_STALE, the completed process, the fake's state directory).
+    """
+    import json
+    import os
+    import shlex
+    import subprocess
+    from canine.localization.base import bucket_fresh_function
+    path, state = install_fake_gcs(tmp_path, exists=True, labels={"wolf": "success"})
+    (state / "ages.json").write_text(json.dumps(
+        {"gs://{}/{}".format(FRESH_BUCKET, name): entry for name, entry in objects.items()}))
+    script = "\n".join(bucket_fresh_function() + [
+        "rc=0",
+        "canine_bucket_fresh {} {} {} || rc=$?".format(
+            FRESH_BUCKET, margin, " ".join(shlex.quote("gs://{}/{}".format(FRESH_BUCKET, u)) for u in urls)),
+        'echo "RC $rc"',
+        'for u in "${CANINE_BUCKET_STALE[@]}"; do echo "STALE $u"; done',
+    ])
+    proc = subprocess.run(["bash", "-c", "set -e\n" + script], capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, PATH=path, FAKE_STATE=str(state), **env))
+    out = proc.stdout.splitlines()
+    rc = [int(l.split()[1]) for l in out if l.startswith("RC ")]
+    assert rc, proc.stderr
+    return rc[0], [l[len("STALE "):] for l in out if l.startswith("STALE ")], proc, state
+
+
+def fake_ages(state):
+    import json
+    return {url.split("/", 3)[3]: entry for url, entry in json.loads((state / "ages.json").read_text()).items()}
+
+
+def changes(state):
+    """The fake's calls that change an object: customTime updates, composes and removals."""
+    return [c for c in fake_calls(state)
+            if c.startswith(("storage objects update", "storage objects compose", "storage rm"))]
+
+
+class TestAnObjectAtItsExpiryGetsANewGeneration:
+    """
+    Seen on a live cluster, 2026-11-30: a rerun found two localized BAMs in their
+    buckets 4.6 h after their expiry, refreshed their customTime and reused them. The
+    jobs reading them refreshed it again an hour later. The lifecycle rule deleted
+    both 1 h 43 min after the first refresh, and every job reading them failed. A
+    refresh does not save an object already past its expiry, so one that old is given
+    a new generation before anything relies on it.
+    """
+    DAY, LIMIT = 86400, 75600
+
+    def test_a_recent_object_is_left_alone(self, tmp_path):
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(3600)}, ["inp/reads.bam"])
+        assert (rc, stale) == (0, [])
+        assert changes(state) == []
+        assert fake_ages(state)["inp/reads.bam"]["gen"] == 7
+
+    @staticmethod
+    def _seconds_ago(update):
+        """How long ago the customTime a recorded `objects update` call set is."""
+        import calendar
+        import time
+        stamp = update.split("--custom-time=")[1].split()[0]
+        return time.time() - calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+    def test_an_object_past_its_expiry_is_composed_onto_itself(self, tmp_path):
+        import time
+        rc, stale, proc, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY + 4 * 3600)}, ["inp/reads.bam"])
+        assert (rc, stale) == (0, [])
+        url = "gs://{}/inp/reads.bam".format(FRESH_BUCKET)
+        before, compose, after = changes(state)
+        # The new generation starts with the customTime of the old: short of the
+        # expiry, by the time of the compose, and not yet "now" (see the next test).
+        assert before.startswith("storage objects update {} --custom-time=".format(url))
+        assert self.LIMIT - 5 <= self._seconds_ago(before) < self.LIMIT + 60
+        assert compose == "storage objects compose {u} {u} --if-generation-match=7".format(u=url)
+        assert after.startswith("storage objects update {} --custom-time=".format(url))
+        assert self._seconds_ago(after) < 60
+        now = fake_ages(state)["inp/reads.bam"]
+        assert now["gen"] != 7 and time.time() - now["ct"] < 60
+        assert "has been given a new generation" in proc.stderr
+
+    def test_a_failed_compose_leaves_the_object_reading_as_old(self, tmp_path):
+        """
+        Set to now before the compose, an object the compose then failed on looked
+        recent to the next check while still the generation that may be deleted: the
+        check that follows a job's claim reused it.
+        """
+        import time
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY + 4 * 3600)},
+                                        ["inp/reads.bam"], FAKE_COMPOSE="fail")
+        assert rc == 1 and stale == ["gs://{}/inp/reads.bam".format(FRESH_BUCKET)]
+        left = fake_ages(state)["inp/reads.bam"]
+        assert left["gen"] == 7
+        assert time.time() - left["ct"] >= self.LIMIT - 5, "it must still be old by the same measure"
+        assert time.time() - left["ct"] < self.DAY, "and no longer past its expiry"
+
+    def test_mount_leases_are_left_to_expire(self, tmp_path):
+        objects = {"_MOUNTS/node1-12-0": object_aged(self.DAY, gen=1), "inp/reads.bam": object_aged(self.DAY, gen=2)}
+        rc, _, _, state = run_fresh(tmp_path, objects, ["**"])
+        assert rc == 0
+        after = fake_ages(state)
+        assert (after["_MOUNTS/node1-12-0"]["gen"], after["inp/reads.bam"]["gen"]) == (1, 3)
+
+    def test_an_object_near_its_expiry_counts_too(self, tmp_path):
+        """Not yet past it, but it would be before a job that mounts it has beaten twice."""
+        rc, _, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.LIMIT + 5)}, ["inp/reads.bam"])
+        assert rc == 0 and fake_ages(state)["inp/reads.bam"]["gen"] != 7
+
+    def test_just_inside_the_limit_is_left_alone(self, tmp_path):
+        rc, _, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.LIMIT - 600)}, ["inp/reads.bam"])
+        assert rc == 0 and changes(state) == []
+
+    def test_an_object_with_no_custom_time_is_left_alone(self, tmp_path):
+        """It never meets the lifecycle rule; whatever refreshes the content next gives it one."""
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(None)}, ["inp/reads.bam"])
+        assert (rc, stale) == (0, []) and changes(state) == []
+
+    def test_only_the_old_objects_of_a_directory_are_touched(self, tmp_path):
+        objects = {"ref/a.fa": object_aged(600, gen=1), "ref/sub/b.dict": object_aged(self.DAY, gen=2), "other/c": object_aged(self.DAY, gen=3)}
+        rc, stale, _, state = run_fresh(tmp_path, objects, ["ref/**"])
+        assert (rc, stale) == (0, [])
+        after = fake_ages(state)
+        assert (after["ref/a.fa"]["gen"], after["ref/sub/b.dict"]["gen"], after["other/c"]["gen"]) == (1, 3, 3)
+
+    def test_a_name_with_a_space_is_handled(self, tmp_path):
+        rc, _, _, state = run_fresh(tmp_path, {"inp/my reads.bam": object_aged(self.DAY)}, ["inp/my reads.bam"])
+        assert rc == 0 and fake_ages(state)["inp/my reads.bam"]["gen"] != 7
+
+    def test_a_url_that_matches_nothing_is_not_an_error(self, tmp_path):
+        rc, stale, _, _ = run_fresh(tmp_path, {"inp/reads.bam": object_aged(600)}, ["inp/reads.bam", "inp/gone.bai"])
+        assert (rc, stale) == (0, [])
+
+    def test_one_that_cannot_be_given_a_new_generation_is_reported(self, tmp_path):
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY), "inp/reads.bai": object_aged(60)},
+                                        ["inp/reads.bam", "inp/reads.bai"], FAKE_COMPOSE="fail")
+        assert rc == 1
+        assert stale == ["gs://{}/inp/reads.bam".format(FRESH_BUCKET)]
+        assert fake_ages(state)["inp/reads.bam"]["gen"] == 7
+
+    def test_losing_to_another_job_doing_the_same_is_not_a_failure(self, tmp_path):
+        """
+        Shards that mount together each find the object old. One's compose wins; the
+        others' fail on the generation they listed, which is how a generation a job has
+        begun to read is never replaced under it.
+        """
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY)}, ["inp/reads.bam"],
+                                        FAKE_COMPOSE="raced")
+        assert (rc, stale) == (0, [])
+        assert fake_ages(state)["inp/reads.bam"]["gen"] == 8          # the other job's, not composed again
+
+    def test_a_bucket_that_cannot_be_listed_is_told_apart(self, tmp_path):
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY)}, ["inp/reads.bam"], FAKE_LIST="fail")
+        assert (rc, stale) == (2, []) and changes(state) == []
+
+    def test_the_margin_is_three_heartbeats(self):
+        assert make_localizer().bucket_stale_margin == 3 * 3600
+        loc = make_localizer(bucketmount_heartbeat_seconds=7200)
+        assert loc.bucket_stale_margin == 3 * 7200
+        assert " {} ".format(loc.bucket_stale_margin) in "\n".join(loc.bucket_upload_script([gs_item()], "gs://b", "us-central1"))
+
+    def test_the_expiry_is_the_buckets_own(self, tmp_path):
+        """
+        Not this localizer's setting: a bucket keeps the rule it was created with, and
+        a job also mounts the buckets of moved outputs, whose expiry is a week.
+        """
+        objects = {"two_days": object_aged(2 * self.DAY, gen=1), "an_hour_short": object_aged(7 * self.DAY - 3600, gen=2)}
+        rc, _, _, state = run_fresh(tmp_path, objects, ["**"], FAKE_EXPIRY_DAYS="7")
+        after = fake_ages(state)
+        assert rc == 0 and (after["two_days"]["gen"], after["an_hour_short"]["gen"]) == (1, 3)
+
+    def test_a_bucket_with_no_such_rule_has_nothing_to_check(self, tmp_path):
+        """Nothing in it expires by customTime, and it may not be a bucket of canine's at all."""
+        rc, stale, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(30 * self.DAY)}, ["inp/reads.bam"],
+                                        FAKE_EXPIRY_DAYS="")
+        assert (rc, stale) == (0, []) and changes(state) == []
+
+    def test_a_rule_that_cannot_be_read_is_told_apart(self, tmp_path):
+        rc, _, _, state = run_fresh(tmp_path, {"inp/reads.bam": object_aged(self.DAY)}, ["inp/reads.bam"], FAKE_RULE="fail")
+        assert rc == 2 and changes(state) == []
+
+    def test_an_expiry_shorter_than_the_margin_still_leaves_recent_content_alone(self, tmp_path):
+        """Half the expiry then: a one-day bucket under a localizer whose three heartbeats come to 30 h."""
+        objects = {"recent": object_aged(6 * 3600, gen=1), "old": object_aged(13 * 3600, gen=2)}
+        rc, _, _, state = run_fresh(tmp_path, objects, ["**"], margin=30 * 3600)
+        after = fake_ages(state)
+        assert rc == 0 and (after["recent"]["gen"], after["old"]["gen"]) == (1, 3)
+
+
+class TestPopulatedContentAtItsExpiryIsNotReusedAsItIs:
+    """Both places that find a bucket already populated: a node's upload script, and the controller's check."""
+    DEST = "gs://{}/inp/reads.bam".format(FRESH_BUCKET)
+
+    def _state(self, tmp_path, seconds):
+        import json
+        path, state = install_fake_gcs(tmp_path, exists=True, labels={"wolf": "success"})
+        (state / "objects.json").write_text(json.dumps([self.DEST]))
+        (state / "ages.json").write_text(json.dumps({self.DEST: object_aged(seconds)}))
+        return path, state
+
+    def _run(self, tmp_path, script, seconds, **env):
+        import os
+        import subprocess
+        path, state = self._state(tmp_path, seconds)
+        proc = subprocess.run(["bash", "-c", "set -e\n" + script + "\necho CANINE_SCRIPT_DONE"],
+                              env=dict(os.environ, PATH=path, FAKE_STATE=str(state), **env),
+                              capture_output=True, text=True, timeout=120)
+        return proc, state
+
+    def _node(self):
+        return script_for([gs_item(dest=self.DEST)])
+
+    def _controller(self):
+        return "\n".join(make_localizer().bucket_populated_script([gs_item(dest=self.DEST)], "gs://" + FRESH_BUCKET))
+
+    def test_a_node_gives_old_content_a_new_generation_and_reuses_it(self, tmp_path):
+        proc, state = self._run(tmp_path, self._node(), 100000)
+        assert "CANINE_SCRIPT_DONE" in proc.stdout, proc.stderr
+        assert "already populated" in proc.stderr and "has been given a new generation" in proc.stderr
+        assert input_copy_calls(state) == []
+        assert fake_ages(state)["inp/reads.bam"]["gen"] != 7
+
+    def test_a_node_leaves_recent_content_as_it_is(self, tmp_path):
+        proc, state = self._run(tmp_path, self._node(), 3600)
+        assert "already populated" in proc.stderr
+        assert fake_ages(state)["inp/reads.bam"]["gen"] == 7
+        assert not [c for c in changes(state) if "compose" in c]
+
+    def test_a_node_uploads_again_what_it_could_not_renew(self, tmp_path):
+        """Left in place it would be skipped by the copy, and deleted under whatever read it."""
+        proc, state = self._run(tmp_path, self._node(), 100000, FAKE_COMPOSE="fail")
+        assert "CANINE_SCRIPT_DONE" in proc.stdout, proc.stderr
+        assert "already populated" not in proc.stderr
+        assert "removing {}".format(self.DEST) in proc.stderr
+        calls = fake_calls(state)
+        assert "storage rm {}".format(self.DEST) in calls
+        [copy] = input_copy_calls(state)
+        assert calls.index("storage rm {}".format(self.DEST)) < calls.index(copy)
+        assert fake_labels(state).get("wolf") == "success"
+
+    def test_the_controller_gives_old_content_a_new_generation_and_reuses_it(self, tmp_path):
+        proc, state = self._run(tmp_path, self._controller(), 100000)
+        assert proc.returncode == 0 and "already populated" in proc.stderr
+        assert fake_ages(state)["inp/reads.bam"]["gen"] != 7
+
+    def test_the_controller_leaves_what_it_could_not_renew_to_a_node(self, tmp_path):
+        proc, state = self._run(tmp_path, self._controller(), 100000, FAKE_COMPOSE="fail")
+        assert proc.returncode == 1 and "already populated" not in proc.stderr
+        assert not [c for c in fake_calls(state) if c.startswith("storage rm")]
+
+    def test_the_controller_leaves_a_bucket_it_could_not_list_to_a_node(self, tmp_path):
+        proc, _ = self._run(tmp_path, self._controller(), 3600, FAKE_LIST="fail")
+        assert proc.returncode == 1

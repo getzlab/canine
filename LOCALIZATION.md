@@ -183,7 +183,8 @@ The label still carries the state, for readers and for older canine versions, bu
 
 | Label | Meaning | Worker does |
 |---|---|---|
-| `success` + objects present | Content is there | Skip upload, refresh customTime |
+| `success` + objects present, all recent | Content is there | Skip upload, refresh customTime |
+| `success` + objects present, some **at or near their expiry** | Content is there, but a refresh would not keep it | Give those objects a new generation, then as above; re-upload any that could not be given one |
 | `success` + objects **absent** | Content aged out under the lifecycle rule | Take the claim and re-upload |
 | `working`, `stale`, or absent | An upload is in progress, was abandoned, or has not started | Take the claim if it is dead or absent, else wait |
 
@@ -206,6 +207,53 @@ The customTime refresh names a directory as `<prefix>/**`. Given the bare prefix
 `objects update` matched no object, and its error was suppressed, so a directory input was never
 refreshed and expired `localization_expiry_days` after its first upload even while in use.
 Both behaviors were confirmed on a scratch bucket (`PARALLEL_LOCALIZATION.md` §13.91).
+
+### Content at or near its expiry
+
+**Refreshing customTime does not save an object that is already past its expiry.** The
+lifecycle rule acts some time after its condition is met, and deletes the object even if its
+customTime was moved forward in between. Seen on a live cluster (2026-11-30): a workflow was
+rerun 28.6 h after its first run's last refresh. Its two BAMs were still in their buckets, 4.6 h
+past their expiry, so the rerun refreshed them and reused them, and the jobs reading them
+refreshed them again an hour later. Both were deleted 1 h 43 min after the first refresh, under
+those jobs, which failed with gcsfuse's "stale file handle". The project's audit log shows the
+refreshes succeeding and no delete call by anyone: the rule deleted them.
+
+So content present in the bucket is reused only if none of it is at or near its expiry, and an
+object that is gets a **new generation** first (`canine_bucket_fresh`, from
+`bucket_fresh_function` in `base.py`).
+
+* **The limit** is the expiry less three consumer heartbeats (`bucket_stale_margin`): 21 h for
+  a one-day bucket with the defaults. An object whose customTime is that old, or older, is not
+  used as it is. Short of the expiry by that much, an object a job has just mounted cannot
+  reach its expiry because one beat failed.
+* **The expiry is the bucket's own,** read from its lifecycle rule each time, not this
+  localizer's `localization_expiry_days`. A bucket keeps the rule it was created with, and a
+  job also mounts the buckets that hold moved outputs, which expire after a week. A bucket with
+  no `daysSinceCustomTime` rule has nothing to check, and nothing in it is touched.
+* **The new generation** is made by composing the object onto itself
+  (`gcloud storage objects compose <object> <object> --if-generation-match=<generation>`). That
+  is one server-side operation of a couple of seconds whatever the size: 2 s for 320 GB. The
+  result is a composite object, with a CRC32C and no MD5, like the parallel downloader's.
+* **Three steps, in this order.** A new generation starts with the customTime of the one it
+  replaces, and must not start past its expiry. So customTime is first moved up to the limit ago
+  (short of the expiry, and still old by this measure), then the object is composed, then the
+  new generation's customTime is set to now. If the first or second step fails, the object still
+  reads as old and the next check tries again. Set to now before the compose, an object the
+  compose then failed on looked recent to the next check while still being the generation that
+  may be deleted.
+* **The compose is conditional on the generation that was listed.** Shards that mount together
+  each find the object old and each try. One succeeds; the others' fail on the generation, see
+  that it has changed, and go on. A generation a job has begun to read is never replaced under
+  it, which matters because gcsfuse pins the generation when it opens a file.
+* **An object that could not be given one** is not reused. The upload script removes it, so that
+  the copy, which skips what is already there, uploads it again. The controller's check leaves
+  the job to a node. A job mounting it fails before it runs anything (§6).
+* **Left alone:** an object with no customTime, which never meets the rule, and the mount leases
+  under `_MOUNTS/`, which are meant to expire.
+
+This rests on the rule's deletion of the old generation not reaching the new one. That is what
+replacing an object means everywhere else in Cloud Storage, but it has not been observed here.
 
 With every copy run with `-n`, re-uploading puts back only what is missing.
 
@@ -270,8 +318,9 @@ canine to settle each job on the controller (`Orchestrator.resolve_localizations
   claim, heartbeat, release trap and retries all apply, so it competes fairly with node-side
   uploaders. Waiting on another job's live claim holds a controller thread, not a node.
 * **Some input is `mount`:** the controller checks only whether the bucket is
-  already populated (`bucket_populated_script`: `success` plus every object present),
-  refreshing customTime if so. That check is read-only, so the node job still does any
+  already populated (`bucket_populated_script`: `success` plus every object present, none
+  of them at or near its expiry once any that was has been given a new generation, §3),
+  refreshing customTime if so. That check transfers nothing, so the node job still does any
   claiming, uploading and downloading.
 
 A job settled this way is dropped from the batch, the way job avoidance drops one, and is never
@@ -488,8 +537,8 @@ Pass from wolF via `LocalizeToBucket(files=..., <kwarg>=...)`, or workflow-wide 
 | Option | Default | Effect |
 |---|---|---|
 | `localize_to_persistent_disk` | `False` | Master switch for this whole path. `LocalizeToBucket` sets it `True`. Also forces `common = False` (`base.py:158`). |
-| `localization_expiry_days` | `1` | `daysSinceCustomTime` in the lifecycle rule. Bounds *idle* storage, not the life of a running workflow — live content has its clock refreshed on every localization and by the heartbeat. Raise it if you re-run the same inputs over several days and would rather pay for storage than re-transfer. |
-| `bucketmount_heartbeat_seconds` | `3600` | How often a held mount re-stamps customTime (§7). Must be `< localization_expiry_days * 86400 / 4`, else `ValueError` at construction (`base.py:181`) — for the default 1-day expiry, anything `< 21600`. |
+| `localization_expiry_days` | `1` | `daysSinceCustomTime` in the lifecycle rule. Bounds *idle* storage, not the life of a running workflow — live content has its clock refreshed on every localization and by the heartbeat. Raise it if you re-run the same inputs over several days and would rather pay for storage than re-transfer: content found still in its bucket after its expiry is given a new generation and reused (§3), but the rule may delete it at any time before that. |
+| `bucketmount_heartbeat_seconds` | `3600` | How often a held mount re-stamps customTime (§7). Must be `< localization_expiry_days * 86400 / 4`, else `ValueError` at construction (`base.py:181`) — for the default 1-day expiry, anything `< 21600`. Three of these short of a bucket's expiry is also the age at which its content is no longer used as it is (§3, "Content at or near its expiry"): 21 h for a one-day bucket by default. |
 | `bucket_upload_wait_tries` | `90` | 60-second polls a job waits on another job's live claim before requeueing (`exit 5`) — a ~1.5 hour ceiling. **Derived, not guessed**: the bucket route measures 0.57 h for the largest real input, so 0.57 h + the 60 s create ceiling, doubled, is 71 polls. It must exceed the longest upload, or waiters requeue on healthy ones. A dead uploader no longer costs this window: its claim's heartbeat goes stale after 10 minutes and one waiter takes over (§3). Scale by **bytes** if your largest set relays more (`pdl claim --localization-bytes`); a BAM plus indices is ~1.0x, two BAMs is 2.0x, and `gs://` inputs do not count. `canine/test/BENCHMARK_RUNBOOK.md` §6.6/§6.7. |
 | `resolve_on_controller` | `True` | Let `LocalizeToBucket` settle a job on the controller when no node is needed (§3, "When no node is needed"). `CANINE_DISABLE_CONTROLLER_LOCALIZATION`, set on the controller, turns it off at runtime. |
 | `allow_requester_pays` | `False` | If `False`, reading from a requester-pays source raises instead of silently billing `project`. |
@@ -655,19 +704,29 @@ cheaply.
    credentials the image stages (`base.py:2001`); without this the authenticating identity
    depends on whatever ADC happens to resolve to.
 
-6. **Reachability check** (`bucketmount_reachability_check()`, `base.py:1435`). Every input
+6. **Freshness check** (`bucketmount_freshness_check()`). Any object in the bucket that is at or
+   near its expiry is given a new generation before the job relies on it (§3, "Content at or
+   near its expiry"). The task that localized the content checks it the same way, but a job can
+   mount it long after, and its heartbeat would then refresh content already past its expiry,
+   which does not save it. The whole bucket is checked, not this job's inputs alone, because the
+   heartbeat refreshes the whole bucket: an object it refreshed unchecked would look recent to
+   the next job, whatever its state. An object that is still old afterwards fails the job
+   (`exit 1`) before it has run anything. A bucket that could not be listed is only warned of.
+
+7. **Reachability check** (`bucketmount_reachability_check()`, `base.py:1435`). Every input
    symlink pointing into this mount must resolve, or `exit 5`. A mounted-but-empty bucket is
    gcsfuse's nastiest failure mode: the mount succeeds, `mountpoint -q` passes, and reads come
    back ENOENT far from the cause. Two ways to land there — the objects were never written, or
    this node already had the bucket mounted from *before* they were and its metadata cache is
    stale.
 
-7. **Register the mount lease** (§7).
+8. **Register the mount lease** (§7).
 
-8. **Start the heartbeat** (§7).
+9. **Start the heartbeat** (§7).
 
-Steps 6–8 sit **outside** the "mount if not already mounted" conditional, and outside the
-fast path. A job landing on a node
+Steps 6–9 sit **outside** the "mount if not already mounted" conditional, and outside the
+fast path. A job that will be skipped, because its scratch disk is already finished, reads none
+of its inputs and runs neither check. A job landing on a node
 where the bucket is already mounted does no mounting itself, but is every bit as much a consumer.
 
 ---
@@ -723,8 +782,8 @@ that periodically re-stamps customTime across the whole bucket:
 CANINE_BUCKETMOUNT_HB=${CANINE_JOB_INPUTS}/.bucketmount_heartbeat_${CANINE_BUCKETMOUNT}.sh
 cat > "${CANINE_BUCKETMOUNT_HB}" <<'CANINE_HEARTBEAT_EOF'
 while true; do
-  sleep <bucketmount_heartbeat_seconds>
   gcloud storage objects update "gs://$1/**" --custom-time="$(date -u +...)" > /dev/null 2>&1 || :
+  sleep <bucketmount_heartbeat_seconds>
 done
 CANINE_HEARTBEAT_EOF
 set +e; bash "${CANINE_BUCKETMOUNT_HB}" "${CANINE_BUCKETMOUNT}" & \
@@ -733,6 +792,11 @@ set +e; bash "${CANINE_BUCKETMOUNT_HB}" "${CANINE_BUCKETMOUNT}" & \
 
 Design points, each load-bearing:
 
+- **The first beat is at once,** not an interval after the mount. An object close to its expiry
+  when it was mounted would otherwise pass it before the first beat.
+- **It only keeps content from reaching its expiry.** It cannot bring back content that has: a
+  refresh after the expiry does not stop the rule deleting the object (§3, "Content at or near
+  its expiry"). That is what the freshness check before it is for (§6).
 - **The update is bucket-wide** (`gs://$1/` plus a recursive wildcard), so one call per beat
   covers the `_MOUNTS/` lease *and* the data objects — both failure modes above, together.
 - **The bucket is passed as `$1`, not inherited.** The heredoc is quoted so `$(date)` is
