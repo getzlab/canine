@@ -1837,6 +1837,28 @@ class AbstractLocalizer(abc.ABC):
         if F["passthru"].any() and not F["localize"].any():
             return None, True, F.loc[F["passthru"], :].groupby("input", sort = False)["path"].agg(list).to_dict(), []
 
+        # Every file is stored as <input>/<basename>, so different files of one input
+        # that share a basename (an array of per-sample files all called
+        # all.weird.pairs.mat) would be one object: the copies are no-clobber, so the
+        # first would be stored and every URL would read it, with no error. Refuse
+        # them. The same file given twice is one object, rightly. The links in a job's
+        # inputs directory are told apart by a suffix (job_setup_teardown), but nothing
+        # does that for the objects, whose names must not depend on the order given:
+        # the bucket is named from the set of files.
+        clashes = F.loc[F["localize"], :].groupby(["input", "file_basename"], sort = False)["hash"].nunique()
+        clashes = clashes[clashes > 1]
+        if len(clashes):
+            raise ValueError(
+              "Cannot localize to a bucket: {} would each be stored as <input>/<file name>, so all but one "
+              "of them would be lost. Give each file its own input name, e.g. "
+              "wolf.LocalizeToBucket(files = {{\"f%d\" % i : f for i, f in enumerate(files)}}).".format(
+                "; ".join(
+                  "the {} different files named \"{}\" of input \"{}\"".format(n, basename, inp)
+                  for (inp, basename), n in list(clashes.items())[:5]
+                ) + (" (and {} more such names)".format(len(clashes) - 5) if len(clashes) > 5 else "")
+              )
+            )
+
         # content is addressed by input names, files' basenames, and hashes --
         # same scheme as create_persistent_disk's disk_name, so identical input
         # sets converge on the same location

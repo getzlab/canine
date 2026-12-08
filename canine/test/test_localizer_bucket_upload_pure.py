@@ -629,6 +629,74 @@ def s3_item(path="s3://src/reads.bam", dest="gs://wolf-1-us-central1-abc/inp/rea
     return UploadItem(fh=fh, dest=dest, kind="mount")
 
 
+class TestSameNamedFilesOfOneInputAreRefused:
+    """
+    Files of one array input that share a basename (every sample's table called
+    all.weird.pairs.mat) were all given <input>/<basename>: one object. The copies
+    are no-clobber, so the first file was copied and every URL read it, without an
+    error. Such an input is now refused: each file needs its own input name.
+    """
+
+    @staticmethod
+    def _fh(sample, content = None, name = "all.weird.pairs.mat"):
+        fh = MagicMock(spec=HandleGSURL)
+        fh.path = "gs://src-bucket/{}/{}".format(sample, name)
+        fh.rp_string = ""
+        fh.is_dir = False
+        fh.transport_gzip = False
+        fh.hash = "hash-of-" + (content or sample)
+        fh.size = 1000
+        fh.localization_mode = "url"
+        return fh
+
+    @staticmethod
+    def _plan(inputs):
+        loc = make_localizer()
+        loc.staging_dir = "/mnt/nfs/workspace"
+        loc.backend.config = {"zone": "us-central1-c"}
+        loc.project = "proj"
+        with patch("canine.localization.base.get_project_number", return_value="406002258908"):
+            prefix, _, paths, plan = loc.create_bucket_mount(inputs, dry_run=False)
+        return loc, prefix, paths, plan
+
+    def test_an_array_of_same_named_files_is_refused(self):
+        with pytest.raises(ValueError, match = r'the 25 different files named "all\.weird\.pairs\.mat" of input "mats"'):
+            self._plan({"mats": [self._fh("s%d" % i) for i in range(25)]})
+
+    def test_it_is_refused_on_a_dry_run_too(self):
+        """A dry run returns the URLs a job would be given: they must not be handed out for files that would be lost."""
+        loc = make_localizer()
+        loc.backend.config = {"zone": "us-central1-c"}
+        loc.project = "proj"
+        with patch("canine.localization.base.get_project_number", return_value="406002258908"), \
+             pytest.raises(ValueError, match = "own input name"):
+            loc.create_bucket_mount({"mats": [self._fh("s0"), self._fh("s1")]}, dry_run=True)
+
+    def test_one_file_to_an_input_name_is_how_to_give_them(self):
+        fhs = [self._fh("s%d" % i) for i in range(25)]
+        loc, prefix, paths, plan = self._plan({"t%02d" % i: [fh] for i, fh in enumerate(fhs)})
+        urls = [paths["t%02d" % i][0] for i in range(25)]
+        assert len(set(urls)) == 25
+        assert all(u.endswith("/t%02d/all.weird.pairs.mat" % i) for i, u in enumerate(urls))
+        # the URL a consumer is given for a source is where that source is copied to
+        dest_of = {p.fh.path: p.dest for p in plan}
+        for fh, url in zip(fhs, urls):
+            assert dest_of[fh.path] == "gs://" + url[len("bucketmount://"):]
+        copies = input_copies("\n".join(loc.bucket_upload_script(plan, prefix, "us-central1")))
+        assert len(copies) == 25 and len({re.findall(r"gs://wolf-\S+", c)[-1] for c in copies}) == 25
+
+    def test_differently_named_files_of_one_input_are_still_taken(self):
+        fhs = [self._fh("s0", name = "a.mat"), self._fh("s1", name = "b.mat")]
+        _, _, paths, _ = self._plan({"mats": fhs, "ref": [self._fh("r", name = "a.mat")]})
+        assert [u.rsplit("/", 2)[1:] for u in paths["mats"]] == [["mats", "a.mat"], ["mats", "b.mat"]]
+        # the same basename under another input was never a clash
+        assert paths["ref"][0].endswith("/ref/a.mat")
+
+    def test_the_same_file_given_twice_is_one_object(self):
+        _, _, paths, _ = self._plan({"mats": [self._fh("s0", content = "x"), self._fh("s0", content = "x")]})
+        assert paths["mats"][0] == paths["mats"][1] and paths["mats"][0].endswith("/mats/all.weird.pairs.mat")
+
+
 class TestNonGsSourcesUseAReadWriteMount:
     """
     Sources with no server-side copy must still keep the shared NFS mount out of

@@ -73,6 +73,14 @@ the consume half; a `LocalizeToBucket` task (whose `script` is `":"`, a no-op �
    mutex. A local path on the NFS share (`/mnt/nfs/...`) is not planned at all: it passes through
    as its path (§4b), and is left out of the content hash.
 
+   Each file's object is `<input name>/<file name>`. Different files of one input that share a
+   file name (an array of per-sample files all called `all.weird.pairs.mat`) would therefore be
+   one object: the copies are no-clobber, so the first would be stored and every URL would read
+   it. `create_bucket_mount()` raises a `ValueError` for such an input instead. Give each file
+   its own input name; `wolf.LocalizeToBucket` takes one file per name and refuses an array.
+   The `_2`, `_3` suffixes that tell same-named files apart belong to the links in a job's
+   inputs directory (`job_setup_teardown`), not to the objects.
+
 4. **The controller uploads local paths**, if there are any (§4b): files on its own disks, which
    no worker can read.
 
