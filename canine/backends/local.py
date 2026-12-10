@@ -5,10 +5,58 @@ import io
 import sys
 import subprocess
 import shutil
+import threading
 from .base import AbstractSlurmBackend, AbstractTransport
 from ..utils import ArgumentHelper, check_call, isatty
-from agutil import StdOutAdapter
 import pandas as pd
+
+class _OutputCollector(object):
+    """
+    Collects everything written to a pipe on a background thread (optionally echoing
+    it to our stdout), for a subprocess's stdout or stderr.
+
+    Replaces agutil.StdOutAdapter, which reads 64 bytes at a time and appends each
+    read with `bytes += chunk`: every append copies the whole buffer, so reading N
+    bytes costs O(N^2 / 64). That's invisible for small outputs, but a large sacct
+    query (e.g. the end-of-run cost summary's sacct over every node of a ~140k-job
+    run, tens of MB) took hours. This reads up to 1 MiB at a time and joins once.
+    """
+    CHUNK = 1 << 20
+
+    def __init__(self, display: bool = False):
+        self.display = display
+        self.readFD, self.writeFD = os.pipe()
+        self._chunks = []
+        self._thread = threading.Thread(target = self._worker, daemon = True)
+        self._thread.start()
+
+    def _worker(self):
+        while True:
+            chunk = os.read(self.readFD, self.CHUNK)
+            if not chunk:
+                break
+            if self.display:
+                os.write(sys.stdout.fileno(), chunk)
+            self._chunks.append(chunk)
+
+    def kill(self):
+        """
+        Call once the subprocess has exited: closes our copy of the write end so the
+        reader sees EOF, waits for it to drain the pipe, and closes the read end.
+        """
+        try:
+            os.close(self.writeFD)
+        except OSError:
+            pass
+        self._thread.join()
+        try:
+            os.close(self.readFD)
+        except OSError:
+            pass
+
+    @property
+    def buffer(self) -> bytes:
+        return b"".join(self._chunks)
 
 class LocalTransport(AbstractTransport):
     """
@@ -136,8 +184,8 @@ class LocalSlurmBackend(AbstractSlurmBackend):
             interactive = False
         if interactive:
             stdinFD = os.dup(sys.stdin.fileno())
-        stdout = StdOutAdapter(interactive)
-        stderr = StdOutAdapter(interactive)
+        stdout = _OutputCollector(interactive)
+        stderr = _OutputCollector(interactive)
         proc = subprocess.Popen(
             command,
             shell=True,
