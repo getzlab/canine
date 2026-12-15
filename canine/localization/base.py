@@ -55,9 +55,23 @@ SCRATCH_DISK_PROVENANCE = ".canine_provenance"
 # It only affects speed, so failing to set it doesn't fail the job.
 DISK_READ_AHEAD_SECTORS = 32768
 
-def read_ahead_line(device):
+# Read-ahead for a disk in the job that creates and writes it (3 MiB). A tool
+# reads its own temporary files many at a time, beside the memory it holds, and
+# each open file keeps a read-ahead window in the page cache: a merge of 208
+# files on a node with 5 GB of page cache read them 3.2 times over at 16 MiB,
+# the windows dropped before they were used, and once at 1 MiB, in a third of
+# the time. With 3 to 5 GB of page cache, pages are read again once the windows
+# together (files times read-ahead) pass about 1.5 GB: 470 streams read nothing
+# again at 3 MiB, a little at 3.5 MiB, and were read 1.9 times over at 4 MiB
+# and 2.5 at 6 MiB. So 3 MiB allows some 500 files. One stream reads within 4%
+# of the disk's limit on a 700 GB pd-standard, and at three quarters of
+# 16 MiB's speed on a 4,000 GB one. Later jobs read the disk's finished files
+# at DISK_READ_AHEAD_SECTORS.
+WRITTEN_DISK_READ_AHEAD_SECTORS = 6144
+
+def read_ahead_line(device, sectors = DISK_READ_AHEAD_SECTORS):
     """The shell line that sets a device's read-ahead (see DISK_READ_AHEAD_SECTORS)."""
-    return "sudo blockdev --setra {} {} || true".format(DISK_READ_AHEAD_SECTORS, device)
+    return "sudo blockdev --setra {} {} || true".format(sectors, device)
 
 # How long a scratch disk's mount may take. A disk resumed after a preemption is
 # mounted with its ext4 journal still to replay; on a hard-clipping shard's
@@ -1567,7 +1581,7 @@ class AbstractLocalizer(abc.ABC):
             'if [[ $(sudo blkid -o value -s TYPE /dev/disk/by-id/google-${GCP_DISK_NAME}) != "ext4" ]]; then',
             'sudo mkfs.ext4 -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard /dev/disk/by-id/google-${GCP_DISK_NAME}',
             'fi',
-            read_ahead_line('/dev/disk/by-id/google-"${GCP_DISK_NAME}"'),
+            read_ahead_line('/dev/disk/by-id/google-"${GCP_DISK_NAME}"', WRITTEN_DISK_READ_AHEAD_SECTORS),
 
             ## mount
             'if [[ ! -d "$GCP_TSNT_DISKS_DIR/$GCP_DISK_NAME" ]]; then',
